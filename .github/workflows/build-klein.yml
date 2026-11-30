@@ -1,0 +1,62 @@
+name: build-klein-image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout worker-comfyui source
+        uses: actions/checkout@v4
+        with:
+          repository: runpod-workers/worker-comfyui
+          path: worker-src
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build worker base with ComfyUI 0.41.3
+        uses: docker/build-push-action@v6
+        with:
+          context: worker-src
+          target: base
+          build-args: |
+            COMFYUI_VERSION=0.41.3
+          tags: ghcr.io/tacknpop-jpg/runpod-flux3-klein:base-0413
+          push: true
+      - name: Install crane
+        run: |
+          curl -sL https://github.com/google/go-containerregistry/releases/download/v0.20.4/go-containerregistry_Linux_x86_64.tar.gz -o /tmp/crane.tgz
+          tar -xzf /tmp/crane.tgz -C /tmp crane
+          sudo install -m 0755 /tmp/crane /usr/local/bin/crane
+          crane version
+      - name: Log crane in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build model layers (ungated mirror, sizes verified 2026-11-30)
+        run: |
+          set -euo pipefail
+          mkdir -p work layers
+          make_layer () {
+            local url="$1" destdir="$2" fname="$3" out="$4"
+            mkdir -p "work/$destdir"
+            curl -fL --retry 3 -o "work/$destdir/$fname" "$url"
+            tar --owner=0 --group=0 --numeric-owner -cf "layers/$out" -C work "$destdir"
+            rm -rf work
+            mkdir -p work
+          }
+          BASE="https://huggingface.co/ml-resources/flux-3-image-klein-comfy/resolve/main"
+          make_layer "$BASE/diffusion_models/flux3-image-klein-int8-convrot.safetensors" "comfyui/models/diffusion_models" "flux3-image-klein-int8-convrot.safetensors" "diffusion.tar"
+          make_layer "$BASE/text_encoders/qwen3vl_4b_int8_convrot.safetensors" "comfyui/models/text_encoders" "qwen3vl_4b_int8_convrot.safetensors" "text.tar"
+          make_layer "$BASE/text_encoders/qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors" "comfyui/models/text_encoders" "qwen3.5_9b_flux3_prompt_upsampler_w4a8.safetensors" "upsampler.tar"
+          make_layer "$BASE/vae/flux2-vae.safetensors" "comfyui/models/vae" "flux2-vae.safetensors" "vae.tar"
+          ls -la layers
+      - name: Append models and push final image
+        run: |
+          crane append -b ghcr.io/tacknpop-jpg/runpod-flux3-klein:base-0413 -f layers/diffusion.tar -f layers/text.tar -f layers/upsampler.tar -f layers/vae.tar -t ghcr.io/tacknpop-jpg/runpod-flux3-klein:v1
+          crane manifest ghcr.io/tacknpop-jpg/runpod-flux3-klein:v1 | head -c 2000
